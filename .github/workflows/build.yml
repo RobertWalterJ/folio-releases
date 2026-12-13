@@ -1,0 +1,212 @@
+name: Build
+
+# Builds Folio from its private source repo on this public repo's free runners
+# (see the private repo's CLAUDE.md: Actions minutes are shared and limited).
+# Started by the private repo on each push to its default branch that changes
+# code (repository_dispatch "build" with the commit), or by hand.
+# Steps: tests and security checks on Linux; on Windows, build the installer,
+# install it silently, check the Claude connector answers (off, nothing
+# listening), scan with Microsoft Defender, then publish here.
+# Version: major.minor from package.json, patch = one more than the newest
+# release here with the same major.minor (never lower, or Windows would treat
+# the installer as a downgrade).
+#
+# Secrets: SOURCE_TOKEN (fine-grained, Contents read on RobertWalterJ/folio),
+# TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD (Folio's own
+# updater key). Build logs here are public: never print source, secrets or
+# personal data. Nothing here runs for pull requests or forks.
+on:
+  repository_dispatch:
+    types: [build]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit or branch of RobertWalterJ/folio to build"
+        default: claude/affectionate-wright-2q1lse
+      publish:
+        description: "Publish a release when every check passes"
+        type: boolean
+        default: false
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SRC_REF: ${{ github.event.client_payload.sha || inputs.sha || 'claude/affectionate-wright-2q1lse' }}
+  WANT_PUBLISH: ${{ github.event.client_payload.publish || inputs.publish || false }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: RobertWalterJ/folio
+          ref: ${{ env.SRC_REF }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node scripts/vendor.mjs
+      - run: npm test
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: RobertWalterJ/folio
+          ref: ${{ env.SRC_REF }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node scripts/vendor.mjs
+      - run: node scripts/fetch-model.mjs
+      - name: Hostile files and network lockdown
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+          npm run hostile
+          npm run kokoro
+          npm run ocr
+      - name: npm audit (fails on high or critical)
+        run: node scripts/audit-ci.mjs
+      - name: cargo audit (warning only)
+        continue-on-error: true
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file src-tauri/Cargo.lock
+
+  windows:
+    needs: [test, security]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: RobertWalterJ/folio
+          ref: ${{ env.SRC_REF }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node scripts/vendor.mjs
+      - name: Fetch the Kokoro voice model (pinned, hash checked; bundled into the installer)
+        run: node scripts/fetch-model.mjs
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Next version number
+        id: ver
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          MM=$(node -p "require('./package.json').version.split('.').slice(0,2).join('.')")
+          LAST=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' \
+            | sed -n "s/^v${MM//./\\.}\.\([0-9]\+\)$/\1/p" | sort -n | tail -1)
+          NEXT=$(( ${LAST:-0} + 1 ))
+          echo "build=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "Folio $MM.$NEXT"
+      - name: Stamp version
+        env:
+          FOLIO_BUILD: ${{ steps.ver.outputs.build }}
+        run: node scripts/stamp-version.mjs
+      - name: Is this run publishing?
+        id: release
+        shell: bash
+        run: |
+          VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          if [ "$WANT_PUBLISH" = "true" ]; then echo "publish=true" >> "$GITHUB_OUTPUT"; echo "v$VER: will publish"; else echo "publish=false" >> "$GITHUB_OUTPUT"; echo "v$VER: build and test only"; fi
+      - name: Build the installer
+        if: steps.release.outputs.publish != 'true'
+        shell: bash
+        run: |
+          node -e "const f='src-tauri/tauri.conf.json',fs=require('fs'),c=JSON.parse(fs.readFileSync(f));c.bundle.createUpdaterArtifacts=false;fs.writeFileSync(f,JSON.stringify(c,null,2))"
+          npx tauri build
+      - name: Build the signed release
+        if: steps.release.outputs.publish == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build
+      - name: Smoke test, install the setup silently and check the connector
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1).FullName
+          Write-Host "Setup: $(Split-Path $setup -Leaf)"
+          $p = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          Write-Host "Installer exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "installer failed" }
+          $found = Get-ChildItem -Path "$env:LOCALAPPDATA" -Recurse -Filter folio.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $found) { throw "folio.exe was not installed under LOCALAPPDATA" }
+          "SETUP_EXE=$setup" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "INSTALLED_EXE=$($found.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          node scripts/connector-check.cjs $found.FullName FOLIO_CONNECTOR_DIR folio_status
+          if ($LASTEXITCODE -ne 0) { throw "connector check failed" }
+      - name: Smoke test, Microsoft Defender scan
+        shell: pwsh
+        run: |
+          try { Update-MpSignature -ErrorAction Stop } catch { Write-Host "Update-MpSignature failed (ignored): $_" }
+          $cands = @("$env:ProgramFiles\Windows Defender\MpCmdRun.exe") + (Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | ForEach-Object FullName)
+          $mp = $cands | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $mp) { Write-Host "::warning::Microsoft Defender (MpCmdRun.exe) is not available on this runner, so the Defender scan did NOT run."; exit 0 }
+          $bad = $false
+          foreach ($f in @($env:SETUP_EXE, $env:INSTALLED_EXE)) {
+            Write-Host "Scanning $(Split-Path $f -Leaf)"
+            $out = & $mp -Scan -ScanType 3 -File $f -DisableRemediation 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) { $bad = $true }
+          }
+          if ($bad) { throw "Microsoft Defender reported a threat or a scan error (see output above)" }
+          Write-Host "Defender found no threats."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: folio-windows
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+      - name: Publish the release for the in-app updater
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          SIG=$(ls src-tauri/target/release/bundle/nsis/*-setup.exe.sig | head -1)
+          [ -n "$SIG" ] || { echo "No updater signature: is TAURI_SIGNING_PRIVATE_KEY set?"; exit 1; }
+          EXE="${SIG%.sig}"
+          NAME=$(basename "$EXE")
+          VER="${TAG#v}"
+          node -e "
+            const fs=require('fs');
+            const v=JSON.parse(fs.readFileSync('app/version.json'));
+            fs.writeFileSync('latest.json', JSON.stringify({
+              version: '$VER',
+              notes: v.notes.join('\n'),
+              pub_date: new Date().toISOString(),
+              platforms: { 'windows-x86_64': {
+                signature: fs.readFileSync(process.argv[1], 'utf8').trim(),
+                url: 'https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/$NAME'
+              } }
+            }, null, 2));
+            fs.writeFileSync('notes.md', v.notes.map(n => '- ' + n).join('\n'));
+          " "$SIG"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Folio $VER" --notes-file notes.md "$EXE" latest.json
